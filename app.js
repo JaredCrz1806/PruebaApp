@@ -44,6 +44,33 @@ function estadoSync() {
   $('#sync').textContent = !conf.url ? 'Solo en este iPhone' : enviando ? 'Sincronizando…' : conf.error ? '⚠️ Error de sincronización' : conf.pendiente ? 'Pendiente de enviar' : '✓ Sheets ' + conf.ultima;
 }
 
+// ---------- Bandeja de Atajos ----------
+let porRevisar = [], trayendo = false;
+async function quita(ids) { try { await llama({ accion: 'quitar', ids }); } catch (e) {} }
+async function traeBandeja() {
+  if (!conf.url || trayendo || !navigator.onLine || document.hidden) return;
+  trayendo = true;
+  try {
+    const { items = [] } = await llama({ accion: 'bandeja' });
+    conf.descartados = conf.descartados || [];
+    const visto = x => conf.descartados.includes(x.id) || S.movs.some(m => m.id === x.id);
+    const listos = items.filter(visto).map(x => x.id);
+    const directos = items.filter(x => x.auto && !visto(x));
+    for (const { id, tipo, monto, categoria, nota, fecha } of directos) S.movs.push({ id, tipo, monto, categoria, nota, fecha, deudaId: '' });
+    porRevisar = items.filter(x => !x.auto && !visto(x));
+    if (directos.length) guarda(); else pinta();
+    const fuera = [...listos, ...directos.map(x => x.id)];
+    if (fuera.length) await quita(fuera);
+  } catch (e) {}   // script antiguo o sin conexión: se intenta al volver a abrir
+  trayendo = false;
+}
+function tarjetaRevisar() {
+  const lista = porRevisar.filter(x => !S.movs.some(m => m.id === x.id));
+  if (!lista.length) return '';
+  return `<h2>Por revisar (${lista.length})</h2><div class="card">${lista.map(x => `<div class="item"><div class="row"><span>${x.tipo === 'ingreso' ? 'Ingreso' : 'Gasto'} detectado</span><b>${mx(x.monto)}</b></div>
+  <small>${corta(x.fecha)} · ${esc(x.nota)}</small><div class="actions"><button class="primary" data-a="aceptar" data-id="${esc(x.id)}">Revisar</button><button data-a="descartar" data-id="${esc(x.id)}">Descartar</button></div></div>`).join('')}</div>`;
+}
+
 // ---------- Vistas ----------
 function barra(nombre, plan, real, verbo) {
   const pct = plan ? Math.min(100, Math.max(0, real / plan * 100)) : real > 0 ? 100 : 0;
@@ -66,7 +93,7 @@ const VISTAS = {
     const t = totales(S.movs), p = planSemanal(S, lunes(iso(new Date())));
     const debo = S.deudas.reduce((a, d) => a + pendiente(d, S.movs), 0);
     const gastado = p.real.necesidades + p.real.libre;
-    return `<div class="card hero"><small>Disponible</small><div class="big">${mx(t.disponible)}</div><small>Sin contar lo que ya apartaste</small></div>
+    return tarjetaRevisar() + `<div class="card hero"><small>Disponible</small><div class="big">${mx(t.disponible)}</div><small>Sin contar lo que ya apartaste</small></div>
     <div class="grid"><div class="card"><small>Ingreso semanal</small><br><b class="ok">${mx(p.ingreso)}</b></div><div class="card"><small>Gasto semanal</small><br><b>${mx(gastado)}</b></div>
     <div class="card"><small>Ahorrado</small><br><b>${mx(t.ahorrado)}</b></div><div class="card"><small>Debo</small><br><b class="${debo ? 'bad' : ''}">${mx(debo)}</b></div></div>
     <h2>Últimos movimientos</h2><div class="card">${recientes().slice(0, 6).map(filaMov).join('') || '<span class="mut">Toca + y registra tu primer ingreso.</span>'}</div>`;
@@ -148,8 +175,9 @@ function formMov(m, previo) {
         const max = totales(S.movs.filter(y => y.id !== x.id)).ahorrado;
         if (monto > max) { alert('Solo tienes ahorrado ' + mx(max)); return false; }
       }
-      const n = { id: m ? m.id : nuevoId(), tipo, monto, fecha: f.fecha, nota: f.nota.trim(), categoria: tipo === 'gasto' ? f.categoria : '', deudaId: x.deudaId || '' };
+      const n = { id: m ? m.id : x.id || nuevoId(), tipo, monto, fecha: f.fecha, nota: f.nota.trim(), categoria: tipo === 'gasto' ? f.categoria : '', deudaId: x.deudaId || '' };
       if (m) Object.assign(m, n); else S.movs.push(n);
+      if (!m && x.id) quita([x.id]);
     }, m && (() => { S.movs = S.movs.filter(y => y.id !== m.id); }));
   const t = $('#dlg [name=tipo]');
   if (t) (t.onchange = () => { $('#cat').hidden = t.value !== 'gasto'; })();
@@ -178,6 +206,11 @@ document.addEventListener('click', async e => {
   const { a, id, v, n, t, d, m } = b.dataset;
   if (a === 'ir') { vista = v; pinta(); scrollTo(0, 0); }
   if (a === 'sem') { semana = sumaDias(semana, +n); pinta(); }
+  if (a === 'aceptar') { const x = porRevisar.find(y => y.id === id); formMov(null, { id: x.id, tipo: x.tipo, monto: x.monto, categoria: x.categoria, nota: x.nota, fecha: x.fecha }); }
+  if (a === 'descartar' && confirm('¿Descartar este aviso?')) {
+    conf.descartados = [...(conf.descartados || []), id].slice(-200); guardaConf();
+    porRevisar = porRevisar.filter(y => y.id !== id); pinta(); quita([id]);
+  }
   if (a === 'editar') formMov(S.movs.find(x => x.id === id));
   if (a === 'mov') formMov(null, { tipo: t, deudaId: d, monto: +m || 0, fecha: iso(new Date()) });
   if (a === 'deuda') formDeuda(S.deudas.find(x => x.id === id));
@@ -221,8 +254,8 @@ document.addEventListener('submit', async e => {
     await sincroniza(); pinta();
   }
 });
-addEventListener('online', () => sincroniza());
-document.addEventListener('visibilitychange', () => sincroniza());
+addEventListener('online', () => { sincroniza(); traeBandeja(); });
+document.addEventListener('visibilitychange', () => { sincroniza(); traeBandeja(); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 navigator.storage?.persist?.();
-pinta(); sincroniza();
+pinta(); sincroniza(); traeBandeja();
